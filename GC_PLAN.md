@@ -41,39 +41,25 @@ $5,000/month, growing with every channel bump. Intelligent-Tiering has
 already moved cold data to its cheapest tier ($4/TB). It can never
 delete anything and charges monitoring rent per object forever.
 
-### B. Archive only
+### B. Archive + delete markers
 
-Move the archive set to Deep Archive. Nar bytes remain restorable
-indefinitely (bulk restore, up to 48 h, $2.50/TB). Deep Archive objects
-reject reads, so the narinfo/ls of each archived nar gets a delete
-marker in the same generation: clients see a clean cache miss instead
-of a failing nar download. Tagging selects the objects: a
-lifecycle rule cannot target a key list, so a Batch job tags the
-archive set, the rule transitions it, and a second Batch job removes
-the tags afterwards (tag storage would otherwise rent ~$27/month).
+Move the archive set to Deep Archive and put delete markers on the
+delete set via free DeleteObjects calls. Nar bytes remain restorable
+indefinitely (bulk restore, up to 48 h, $2.50/TB), delete-marked bytes
+stay as noncurrent versions as long as no expiry rule runs. Clients see
+clean cache misses for everything. Tagging selects the archive set: a
+lifecycle rule cannot target a key list, so a Batch job tags it, the
+rule transitions it, and a second Batch job removes the tags afterwards
+(tag storage would otherwise rent ~$27/month).
 
 | | |
 |---|---|
 | One-time | ~$2,650 (tag $250 + transition $2,100 + untag $250 + walk GETs $40) |
-| Saves | ~$1,600/month (storage $1,500 + monitoring $100) |
+| Saves | ~$1,600/month (storage $1,500 + monitoring $100), hidden small objects still bill until C |
 | Payback | ~6 weeks |
-| Risk | none: wrongly archived object = slow restore, not loss |
-
-### C. Archive + delete markers
-
-Scenario B plus deleting the delete set via free DeleteObjects calls.
-On the versioned bucket a delete creates a delete marker: clients see
-clean cache misses, but the bytes stay as noncurrent versions. This
-assumes no noncurrent-version expiry, so everything remains recoverable
-and the small-object storage keeps billing until scenario F.
-
-| | |
-|---|---|
-| One-time | ~$2,650 (same as B, DeleteObjects is free and needs no tagging) |
-| Saves | ~$1,600/month (same as B, bytes are hidden but still stored) |
 | Risk | none, everything recoverable |
 
-### D. Full delete
+### C. Full delete
 
 Expire the noncurrent versions behind the delete markers (and possibly
 delete the archive set instead of transitioning it). Only this step
@@ -85,7 +71,7 @@ destroys bytes.
 | Also deleting the archive set | further ~$500/month, skips the $2,100 transition |
 | Risk | permanent, no recovery after the expiry runs |
 
-### E. Pack small objects into archives
+### D. Pack small objects into archives
 
 Download the delete set, pack it into ~4 GB tar shards by hash prefix,
 upload the shards straight to Deep Archive, delete the originals. An
@@ -95,18 +81,18 @@ restores can recover single objects without thawing a whole shard.
 | | |
 |---|---|
 | One-time | ~$750 (GETs $560 + EC2 days + uploads) |
-| Saves | ~$2,400/month (as D) minus $40/month DA storage |
+| Saves | ~$2,400/month (as C) minus $40/month DA storage |
 | Risk | none for bytes, but the packing pipeline is new code |
 
-### F. Delete without archiving
+### E. Delete without archiving
 
-Same reachability walk and plan as D, but the big nars are deleted like
+Same reachability walk and plan as C, but the big nars are deleted like
 everything else instead of transitioning to Deep Archive.
 
 | | |
 |---|---|
 | One-time | ~$40 (walk GETs only, no tagging, no transition) |
-| Saves on top of D | ~$500/month Deep Archive storage |
+| Saves on top of C | ~$500/month Deep Archive storage |
 | Risk | dead nar bytes unrecoverable once the expiry runs |
 
 ## Summary
@@ -114,8 +100,7 @@ everything else instead of transitioning to Deep Archive.
 | Scenario | One-time | Monthly after | Bill after |
 |---|---|---|---|
 | A. nothing | $0 | $0 saved | $5,000 |
-| B. archive only | ~$2,650 | ~$1,600 saved | ~$3,400 |
-| C. B + delete markers | ~$2,650 | ~$1,600 saved | ~$3,400 |
-| D. C + expiry | ~$2,650 | ~$2,400 saved | ~$2,600 |
-| E. D + packed archives | ~$3,400 | ~$2,360 saved | ~$2,650 |
-| F. delete, no archive | ~$40 | ~$2,900 saved | ~$2,100 |
+| B. archive + delete markers | ~$2,650 | ~$1,600 saved | ~$3,400 |
+| C. B + expiry | ~$2,650 | ~$2,400 saved | ~$2,600 |
+| D. C + packed archives | ~$3,400 | ~$2,360 saved | ~$2,650 |
+| E. delete, no archive | ~$40 | ~$2,900 saved | ~$2,100 |
