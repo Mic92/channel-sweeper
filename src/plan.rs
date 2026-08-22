@@ -55,7 +55,10 @@ fn classify(db: &Db, walk: &Walk, f: &Filters, row: &Row) -> Result<Verdict> {
             _ => Verdict::Dead(Reason::Unreachable, "narinfo"),
         });
     }
-    if let Some(h) = key.strip_suffix(".ls").and_then(store_hash) {
+    let ls = key
+        .strip_suffix(".ls")
+        .or_else(|| key.strip_suffix(".ls.xz"));
+    if let Some(h) = ls.and_then(store_hash) {
         return Ok(match db.id_of(&h)? {
             Some(id) if walk.live.contains(id) => Verdict::Live,
             _ => Verdict::Dead(Reason::Unreachable, "ls"),
@@ -203,6 +206,7 @@ mod tests {
             row(&format!("{}.narinfo", encode_hash(&live_hash)), 500, 100),
             row(&format!("{}.narinfo", encode_hash(&dead_hash)), 500, 100),
             row(&format!("{}.ls", encode_hash(&dead_hash)), 100, 100),
+            row(&format!("{}.ls.xz", encode_hash(&dead_hash)), 100, 100),
             row(&format!("nar/{FH_LIVE}.nar.zst"), 5 << 20, 100),
             row(&format!("nar/{FH_DEAD}.nar.xz"), 5 << 20, 100),
             row(&format!("nar/{FH_DEAD}.nar.xz"), 100, 999_999), // too young
@@ -211,7 +215,7 @@ mod tests {
             row("nix-cache-info", 100, 100), // never touched
         ];
         let s = run(&db, &walk, rows.into_iter(), &filters())?;
-        assert_eq!(s.planned, 4); // dead narinfo, ls, dead nar, old debuginfo
+        assert_eq!(s.planned, 5); // dead narinfo, ls, ls.xz, dead nar, old debuginfo
         assert_eq!(s.archive, 1);
         assert_eq!(s.archive_bytes, 5 << 20);
         assert_eq!(s.live, 3); // live narinfo, live nar, young debuginfo
