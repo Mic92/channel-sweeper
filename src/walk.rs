@@ -108,12 +108,9 @@ impl Walk {
                         self.process(id, &rec);
                         stats.cached += 1;
                     }
-                    Some(None) => {
-                        self.visited.insert(id);
-                        self.frontier.remove(id);
-                        stats.cached += 1;
-                    }
-                    None => need_fetch.push(id),
+                    // negatives are retried once per generation, the narinfo
+                    // may have been uploaded since
+                    Some(None) | None => need_fetch.push(id),
                 }
             }
 
@@ -260,8 +257,10 @@ mod tests {
             frontier: RoaringTreemap::new(),
         };
         walk2.seed([root]);
+        // only the negative-cached hash is refetched
         let s2 = walk2.run(&db, failing, 8, None).await?;
-        assert_eq!(s2.fetched, 0);
+        assert_eq!(s2.fetched, 1);
+        assert_eq!(s2.missing, 1);
         assert_eq!(walk2.live.len(), 3);
         Ok(())
     }
