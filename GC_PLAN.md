@@ -33,13 +33,13 @@ plus final release bumps, older than 2 years):
 | Batch Operations + PUT tagging | ~$6 per M objects |
 | Bulk restore from Deep Archive | $2.50 per TB, up to 48 h |
 
-## Two decisions
+## Variants
 
-Every sweep makes the same two independent choices. All variants use
-the same reachability walk and plan, clients always see clean cache
-misses, and "keep" always means Deep Archive.
+Every sweep combines one variant per set. All of them use the same
+reachability walk and plan, clients always see clean cache misses, and
+"keep" always means Deep Archive.
 
-**Decision 1: dead nars >= 1 MB (~42 M objects, ~500 TB)**
+**Dead nars >= 1 MB (~42 M objects, ~500 TB)**
 
 | Choice | One-time | Costs after | Recovery |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Keeping needs tagging: a lifecycle rule cannot target a key list, so a
 Batch job tags the set, the rule transitions it, and a second job
 removes the tags.
 
-**Decision 2: dead small objects (~1.4 B objects, ~40 TB)**
+**Dead small objects (~1.4 B objects, ~40 TB)**
 
 | Choice | One-time | Costs after | Recovery |
 |---|---|---|---|
