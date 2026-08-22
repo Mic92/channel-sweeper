@@ -379,6 +379,18 @@ impl Db {
             })
     }
 
+    pub fn exec_done(&self, key: &str) -> Result<bool> {
+        Ok(self.db.get_cf(self.cf("exec"), key)?.is_some())
+    }
+
+    pub fn exec_mark(&self, keys: &[String]) -> Result<()> {
+        let mut wb = WriteBatch::default();
+        for k in keys {
+            wb.put_cf(self.cf("exec"), k, []);
+        }
+        Ok(self.db.write(wb)?)
+    }
+
     pub fn meta(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.db.get_cf(self.cf("meta"), key)?)
     }

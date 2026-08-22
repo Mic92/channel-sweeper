@@ -9,15 +9,28 @@ tagged for lifecycle rules that move large nars to Deep Archive and
 delete small metadata. All state lives in one local RocksDB and every
 phase is resumable.
 
-## Workflow
+## Runbook
+
+One generation, in order:
 
 ```
-fetch-channels -> eval-jobsets -> walk-closure -> plan -> execute
+1. fetch-channels                       new channel bumps -> roots
+2. eval-jobsets --import ...            jobset outpaths -> roots
+3. walk-closure                         narinfo BFS -> live set
+4. plan --inventory-parquet ...         inventory diff -> reviewable plan
+5. review the plan summary and audit samples
+6. pack --upload-bucket ...             delete set -> tar shards in Deep
+                                        Archive, verified per shard
+7. execute --approve-deletes            archive manifests + delete markers
 ```
 
-`audit`, `restore`, and `status` work at any point. Nothing below
-writes to AWS. `execute` and `restore` print `aws` commands for the
-operator to review and run.
+`audit`, `restore`, and `status` work at any point. Steps 1-5 never
+write to AWS. `pack` uploads shards when given `--upload-bucket`,
+otherwise it only writes local files. `execute` refuses to delete a key
+whose pack shard is not verified as uploaded (`--allow-unpacked` skips
+packing entirely) and only touches the bucket with `--approve-deletes`.
+Deletes are delete markers on the versioned bucket. The archive set
+goes through printed Batch Operations commands.
 
 ### fetch-channels
 
@@ -86,8 +99,11 @@ Error: walk not finished: 24928 frontier entries left
 
 ### execute
 
-Writes S3 Batch Operations tagging manifests from the plan. A
-fingerprint over roots and live set rejects plans whose inputs changed.
+Writes S3 Batch Operations tagging manifests for the archive set and,
+with `--approve-deletes`, creates delete markers for the delete set via
+free DeleteObjects calls, checkpointed and resumable. A fingerprint
+over roots and live set rejects plans whose inputs changed, and keys
+whose pack shard is not verified-uploaded are refused.
 
 ```console
 $ channel-sweeper execute --account 080433136561 --out-dir manifests
@@ -104,10 +120,11 @@ Two tag-filtered lifecycle rules on the bucket do the rest:
 
 ### pack
 
-Instead of deleting the small dead objects outright, pack them into tar
-shards for Deep Archive. The index (key to shard and offset) lives in
-the sweeper database, so single objects can be recovered with a ranged
-restore.
+Packs the delete set into tar shards for Deep Archive before anything
+is deleted. With `--upload-bucket` each shard is uploaded, verified,
+and removed locally, so disk usage stays at one shard. The index (key
+to shard and offset) lives in the sweeper database, so single objects
+can be recovered with a ranged restore.
 
 ```console
 $ channel-sweeper pack --limit 20 --shard-size-mb 1 --out-dir shards

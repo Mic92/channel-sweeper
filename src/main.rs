@@ -88,7 +88,7 @@ enum Cmd {
         #[arg(long)]
         allow_empty_live: bool,
     },
-    /// Phase 6: emit Batch Operations tagging manifests from the plan
+    /// Phase 6: archive manifests + direct deletes from the plan
     Execute {
         #[arg(long, default_value = "nix-cache")]
         bucket: String,
@@ -96,6 +96,12 @@ enum Cmd {
         account: String,
         #[arg(long, default_value = "manifests")]
         out_dir: PathBuf,
+        /// actually delete the delete set (DeleteObjects, delete markers)
+        #[arg(long)]
+        approve_deletes: bool,
+        /// allow deleting keys that were not packed to Deep Archive
+        #[arg(long)]
+        allow_unpacked: bool,
     },
     /// Pack the delete set into tar shards for Deep Archive
     Pack {
@@ -111,6 +117,11 @@ enum Cmd {
         /// stop after N objects, resumable
         #[arg(long)]
         limit: Option<u64>,
+        /// upload each shard to this bucket and delete it locally
+        #[arg(long)]
+        upload_bucket: Option<String>,
+        #[arg(long, default_value = "pack")]
+        upload_prefix: String,
     },
     /// Explain why a store hash is live or dead
     Audit { hash: String },
@@ -293,6 +304,8 @@ async fn main() -> Result<()> {
             bucket,
             account,
             out_dir,
+            approve_deletes,
+            allow_unpacked,
         } => {
             let m = execute::emit_manifests(&db, &bucket, &out_dir)?;
             println!(
@@ -300,6 +313,16 @@ async fn main() -> Result<()> {
                 m.archive, m.archive_bytes, m.delete, m.delete_bytes
             );
             println!("{}", execute::job_instructions(&bucket, &account, &out_dir));
+            if approve_deletes {
+                let backend = execute::S3Delete::new(&bucket).await;
+                let s = execute::run_deletes(&db, &backend, allow_unpacked).await?;
+                println!(
+                    "deleted {} objects ({} already done)",
+                    s.deleted, s.skipped_done
+                );
+            } else {
+                println!("# deletes not run, pass --approve-deletes to create delete markers");
+            }
         }
         Cmd::Pack {
             cache_url,
@@ -307,11 +330,18 @@ async fn main() -> Result<()> {
             shard_size_mb,
             concurrency,
             limit,
+            upload_bucket,
+            upload_prefix,
         } => {
             let fetcher = Arc::new(pack::HttpObjects::new(&cache_url)?);
+            let sink: Option<Arc<dyn pack::ShardSink>> = match &upload_bucket {
+                Some(b) => Some(Arc::new(pack::S3Sink::new(b, &upload_prefix).await)),
+                None => None,
+            };
             let stats = pack::pack(
                 &db,
                 fetcher,
+                sink,
                 &out_dir,
                 shard_size_mb << 20,
                 limit,

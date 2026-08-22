@@ -2,11 +2,13 @@
 //! Two static tag-filtered lifecycle rules do the actual archive/delete.
 
 use crate::db::{Action, Db};
+use crate::pack::shard_uploaded;
 use crate::util::urlencode;
 use anyhow::{bail, Result};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use tracing::info;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Manifests {
@@ -65,6 +67,115 @@ pub fn emit_manifests(db: &Db, bucket: &str, dir: &Path) -> Result<Manifests> {
         bail!("plan is empty, nothing to execute");
     }
     Ok(m)
+}
+
+#[async_trait::async_trait]
+pub trait DeleteBackend: Send + Sync {
+    /// Deletes up to 1000 keys (delete markers on a versioned bucket).
+    async fn delete_batch(&self, keys: &[String]) -> Result<()>;
+}
+
+pub struct S3Delete {
+    client: aws_sdk_s3::Client,
+    bucket: String,
+}
+
+impl S3Delete {
+    pub async fn new(bucket: &str) -> Self {
+        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        S3Delete {
+            client: aws_sdk_s3::Client::new(&config),
+            bucket: bucket.to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DeleteBackend for S3Delete {
+    async fn delete_batch(&self, keys: &[String]) -> Result<()> {
+        let objects = keys
+            .iter()
+            .map(|k| {
+                aws_sdk_s3::types::ObjectIdentifier::builder()
+                    .key(k)
+                    .build()
+                    .map_err(anyhow::Error::from)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let out = self
+            .client
+            .delete_objects()
+            .bucket(&self.bucket)
+            .delete(
+                aws_sdk_s3::types::Delete::builder()
+                    .set_objects(Some(objects))
+                    .quiet(true)
+                    .build()?,
+            )
+            .send()
+            .await?;
+        if let Some(e) = out.errors().first() {
+            bail!(
+                "delete failed for {}: {}",
+                e.key().unwrap_or("?"),
+                e.message().unwrap_or("?")
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct DeleteStats {
+    pub deleted: u64,
+    pub skipped_done: u64,
+}
+
+/// Deletes the plan delete set in batches, checkpointed in the exec CF.
+/// Every key must be in a verified-uploaded pack shard unless
+/// `allow_unpacked` is set.
+pub async fn run_deletes(
+    db: &Db,
+    backend: &dyn DeleteBackend,
+    allow_unpacked: bool,
+) -> Result<DeleteStats> {
+    let mut stats = DeleteStats::default();
+    let mut batch = Vec::with_capacity(1000);
+    let mut entries = db.plan_iter();
+    loop {
+        let entry = entries.next().transpose()?;
+        if let Some((key, Action::Delete, ..)) = &entry {
+            if db.exec_done(key)? {
+                stats.skipped_done += 1;
+            } else {
+                match db.pack_entry(key)? {
+                    Some((shard, ..)) if shard_uploaded(db, shard)? => {}
+                    Some((shard, ..)) => {
+                        bail!("{key} is packed in shard {shard} which is not uploaded")
+                    }
+                    None if allow_unpacked => {}
+                    None => {
+                        bail!("{key} is not packed, run pack first or pass --allow-unpacked")
+                    }
+                }
+                batch.push(key.clone());
+            }
+        }
+        let flush = batch.len() == 1000 || (entry.is_none() && !batch.is_empty());
+        if flush {
+            backend.delete_batch(&batch).await?;
+            db.exec_mark(&batch)?;
+            stats.deleted += batch.len() as u64;
+            if stats.deleted % 100_000 < 1000 {
+                info!("deleted {} objects", stats.deleted);
+            }
+            batch.clear();
+        }
+        if entry.is_none() {
+            break;
+        }
+    }
+    Ok(stats)
 }
 
 pub fn job_instructions(bucket: &str, account: &str, dir: &Path) -> String {
@@ -127,6 +238,47 @@ mod tests {
             },
         )?;
         assert!(emit_manifests(&db, "nix-cache", out.path()).is_err());
+        Ok(())
+    }
+
+    struct FakeDelete {
+        deleted: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeleteBackend for FakeDelete {
+        async fn delete_batch(&self, keys: &[String]) -> Result<()> {
+            self.deleted.lock().unwrap().extend_from_slice(keys);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn deletes_with_pack_guard() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Db::open(dir.path())?;
+        db.put_plan("a.narinfo", Action::Delete, Reason::Unreachable, 1, 1)?;
+        db.put_plan("nar/x.nar.xz", Action::Archive, Reason::OrphanNar, 1, 1)?;
+        let backend = FakeDelete {
+            deleted: Default::default(),
+        };
+
+        // unpacked key refuses without the flag
+        assert!(run_deletes(&db, &backend, false).await.is_err());
+
+        // packed but not uploaded refuses too
+        db.put_pack("a.narinfo", 0, 0, 1)?;
+        assert!(run_deletes(&db, &backend, false).await.is_err());
+
+        db.put_meta("pack:uploaded:0", b"1")?;
+        let s = run_deletes(&db, &backend, false).await?;
+        assert_eq!(s.deleted, 1);
+        assert_eq!(backend.deleted.lock().unwrap().as_slice(), ["a.narinfo"]);
+
+        // second run skips via exec checkpoint
+        let s = run_deletes(&db, &backend, false).await?;
+        assert_eq!(s.deleted, 0);
+        assert_eq!(s.skipped_done, 1);
         Ok(())
     }
 }

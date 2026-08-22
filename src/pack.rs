@@ -53,6 +53,60 @@ impl ObjectFetch for HttpObjects {
     }
 }
 
+#[async_trait::async_trait]
+pub trait ShardSink: Send + Sync {
+    /// Durably stores a finalized shard. Must verify before returning.
+    async fn store(&self, path: &Path, name: &str) -> Result<()>;
+}
+
+pub struct S3Sink {
+    client: aws_sdk_s3::Client,
+    bucket: String,
+    prefix: String,
+}
+
+impl S3Sink {
+    pub async fn new(bucket: &str, prefix: &str) -> Self {
+        let config = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
+        S3Sink {
+            client: aws_sdk_s3::Client::new(&config),
+            bucket: bucket.to_string(),
+            prefix: prefix.trim_matches('/').to_string(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ShardSink for S3Sink {
+    async fn store(&self, path: &Path, name: &str) -> Result<()> {
+        let key = format!("{}/{name}", self.prefix);
+        let size = std::fs::metadata(path)?.len();
+        let body = aws_sdk_s3::primitives::ByteStream::from_path(path).await?;
+        self.client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .storage_class(aws_sdk_s3::types::StorageClass::DeepArchive)
+            .body(body)
+            .send()
+            .await
+            .with_context(|| format!("uploading {key}"))?;
+        let head = self
+            .client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .send()
+            .await
+            .with_context(|| format!("verifying {key}"))?;
+        let remote = head.content_length().unwrap_or(-1);
+        if remote != size as i64 {
+            bail!("{key}: uploaded size {remote} != local {size}");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct PackStats {
     pub objects: u64,
@@ -102,9 +156,14 @@ impl Shard {
 
 /// Resumable: completed shards are recorded in meta, an interrupted
 /// shard is rebuilt from its first key.
+pub fn shard_uploaded(db: &Db, shard: u32) -> Result<bool> {
+    Ok(db.meta(&format!("pack:uploaded:{shard}"))?.is_some())
+}
+
 pub async fn pack(
     db: &Arc<Db>,
     fetcher: Arc<dyn ObjectFetch>,
+    sink: Option<Arc<dyn ShardSink>>,
     out_dir: &Path,
     shard_size: u64,
     limit: Option<u64>,
@@ -168,16 +227,14 @@ pub async fn pack(
         db.put_pack(&key, s.seq, offset, data.len() as u64)?;
         stats.objects += 1;
         stats.bytes += data.len() as u64;
-        // the resume cursor advances only when a shard is finalized,
-        // an interrupted shard is rebuilt from its first key
         if s.written >= shard_size {
-            finish_shard(db, shard.take().unwrap(), out_dir)?;
+            finish_shard(db, shard.take().unwrap(), out_dir, &sink).await?;
             stats.shards += 1;
             db.put_meta("pack:after", key.as_bytes())?;
         }
     }
     if let Some(s) = shard.take() {
-        finish_shard(db, s, out_dir)?;
+        finish_shard(db, s, out_dir, &sink).await?;
         stats.shards += 1;
     }
     if !last_key.is_empty() {
@@ -190,10 +247,23 @@ pub async fn pack(
     Ok(stats)
 }
 
-fn finish_shard(db: &Db, s: Shard, out_dir: &Path) -> Result<()> {
+async fn finish_shard(
+    db: &Db,
+    s: Shard,
+    out_dir: &Path,
+    sink: &Option<Arc<dyn ShardSink>>,
+) -> Result<()> {
     let seq = s.seq;
+    let path = shard_path(out_dir, seq);
     s.finish()
-        .with_context(|| format!("finishing {}", shard_path(out_dir, seq).display()))?;
+        .with_context(|| format!("finishing {}", path.display()))?;
+    if let Some(sink) = sink {
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        sink.store(&path, &name).await?;
+        db.put_meta(&format!("pack:uploaded:{seq}"), b"1")?;
+        std::fs::remove_file(&path)?;
+        info!("shard {seq:05} uploaded and removed locally");
+    }
     db.put_meta("pack:next_seq", &(seq + 1).to_le_bytes())?;
     Ok(())
 }
@@ -242,15 +312,25 @@ mod tests {
         db.put_plan("gone.narinfo", Action::Delete, Reason::Unreachable, 1, 1)?;
         let fetcher = Arc::new(FakeObjects { objects });
 
-        let stats = pack(&db, fetcher.clone(), out.path(), 2000, None, 4).await?;
+        let sink_dir = tempfile::tempdir()?;
+        let sink: Arc<dyn ShardSink> = Arc::new(DirSink {
+            dir: sink_dir.path().to_path_buf(),
+        });
+        let stats = pack(&db, fetcher.clone(), Some(sink), out.path(), 2000, None, 4).await?;
         assert_eq!(stats.objects, 5);
         assert_eq!(stats.missing, 1); // gone.narinfo
         assert!(stats.shards >= 2); // 5 * ~1.2KB entries, 2KB shard target
 
-        // index points at real tar entries
+        // uploaded shards are removed locally and marked
+        assert!(std::fs::read_dir(out.path())?.next().is_none());
+        for s in 0..stats.shards {
+            assert!(shard_uploaded(&db, s)?);
+        }
+
+        // index points at real tar entries in the uploaded copy
         let (shard, offset, size) = db.pack_entry("k03.narinfo")?.unwrap();
         assert_eq!(size, 700);
-        let mut f = File::open(shard_path(out.path(), shard))?;
+        let mut f = File::open(sink_dir.path().join(format!("pack-{shard:05}.tar")))?;
         f.seek(std::io::SeekFrom::Start(offset))?;
         let mut ar = tar::Archive::new(f);
         let mut entry = ar.entries()?.next().unwrap()?;
@@ -260,8 +340,20 @@ mod tests {
         assert_eq!(data, vec![3u8; 700]);
 
         // second run is a no-op
-        let again = pack(&db, fetcher, out.path(), 2000, None, 4).await?;
+        let again = pack(&db, fetcher, None, out.path(), 2000, None, 4).await?;
         assert_eq!(again.objects, 0);
         Ok(())
+    }
+
+    struct DirSink {
+        dir: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl ShardSink for DirSink {
+        async fn store(&self, path: &Path, name: &str) -> Result<()> {
+            std::fs::copy(path, self.dir.join(name))?;
+            Ok(())
+        }
     }
 }
