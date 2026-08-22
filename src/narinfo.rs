@@ -1,4 +1,42 @@
-use crate::nixbase32::{decode_hash, HASH_BYTES, HASH_CHARS};
+use crate::nixbase32::{decode_hash, decode_sha256, HASH_BYTES, HASH_CHARS};
+
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+pub enum Compression {
+    #[default]
+    Xz,
+    Zstd,
+    Bzip2,
+    None,
+}
+
+impl Compression {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Zstd,
+            2 => Self::Bzip2,
+            3 => Self::None,
+            _ => Self::Xz,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Xz => 0,
+            Self::Zstd => 1,
+            Self::Bzip2 => 2,
+            Self::None => 3,
+        }
+    }
+
+    pub fn nar_suffix(self) -> &'static str {
+        match self {
+            Self::Xz => ".nar.xz",
+            Self::Zstd => ".nar.zst",
+            Self::Bzip2 => ".nar.bz2",
+            Self::None => ".nar",
+        }
+    }
+}
 
 #[derive(Debug, Default, PartialEq)]
 pub struct NarInfo {
@@ -6,6 +44,8 @@ pub struct NarInfo {
     pub url: String,
     pub references: Vec<[u8; HASH_BYTES]>,
     pub deriver: Option<[u8; HASH_BYTES]>,
+    pub file_hash: [u8; 32],
+    pub compression: Compression,
     pub nar_size: u64,
     pub file_size: u64,
 }
@@ -35,6 +75,18 @@ pub fn parse(input: &str) -> Option<NarInfo> {
                 }
             }
             "Deriver" => info.deriver = path_hash(value),
+            "FileHash" => {
+                info.file_hash = decode_sha256(value.strip_prefix("sha256:")?.as_bytes())?
+            }
+            "Compression" => {
+                info.compression = match value {
+                    "xz" => Compression::Xz,
+                    "zstd" => Compression::Zstd,
+                    "bzip2" => Compression::Bzip2,
+                    "none" => Compression::None,
+                    _ => return None,
+                }
+            }
             "NarSize" => info.nar_size = value.parse().ok()?,
             "FileSize" => info.file_size = value.parse().ok()?,
             _ => {}
@@ -84,6 +136,8 @@ Sig: cache.nixos.org-1:xxxx
         assert_eq!(info.nar_size, 226504);
         assert_eq!(info.file_size, 57433);
         assert!(info.url.ends_with(".nar.zst"));
+        assert_eq!(info.compression, Compression::Zstd);
+        assert_ne!(info.file_hash, [0u8; 32]);
     }
 
     #[test]

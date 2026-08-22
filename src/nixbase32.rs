@@ -17,13 +17,13 @@ static REVERSE: [u8; 256] = reverse_table();
 pub const HASH_CHARS: usize = 32;
 pub const HASH_BYTES: usize = 20;
 
-pub fn decode_hash(s: &[u8]) -> Option<[u8; HASH_BYTES]> {
-    if s.len() != HASH_CHARS {
+pub fn decode(s: &[u8], out: &mut [u8]) -> Option<()> {
+    if s.len() != (out.len() * 8).div_ceil(5) {
         return None;
     }
-    let mut out = [0u8; HASH_BYTES];
-    for n in 0..HASH_CHARS {
-        let digit = REVERSE[s[HASH_CHARS - n - 1] as usize];
+    out.fill(0);
+    for n in 0..s.len() {
+        let digit = REVERSE[s[s.len() - n - 1] as usize];
         if digit == INVALID {
             return None;
         }
@@ -32,9 +32,34 @@ pub fn decode_hash(s: &[u8]) -> Option<[u8; HASH_BYTES]> {
         let j = b % 8;
         out[i] |= digit << j;
         if j > 3 {
-            out[i + 1] |= digit >> (8 - j);
+            let carry = digit >> (8 - j);
+            if i + 1 < out.len() {
+                out[i + 1] |= carry;
+            } else if carry != 0 {
+                return None;
+            }
         }
     }
+    Some(())
+}
+
+pub fn decode_hash(s: &[u8]) -> Option<[u8; HASH_BYTES]> {
+    if s.len() != HASH_CHARS {
+        return None;
+    }
+    let mut out = [0u8; HASH_BYTES];
+    decode(s, &mut out)?;
+    Some(out)
+}
+
+pub const SHA256_CHARS: usize = 52;
+
+pub fn decode_sha256(s: &[u8]) -> Option<[u8; 32]> {
+    if s.len() != SHA256_CHARS {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    decode(s, &mut out)?;
     Some(out)
 }
 
@@ -76,6 +101,13 @@ mod tests {
     fn all_zero() {
         let decoded = decode_hash(b"00000000000000000000000000000000").unwrap();
         assert_eq!(decoded, [0u8; 20]);
+    }
+
+    #[test]
+    fn decodes_sha256_filehash() {
+        let h = b"1f2mkli9jvyy8kvh75zc1v14bwlwxp6l38rvj7cyjy9ll2ll95dr";
+        assert!(decode_sha256(h).is_some());
+        assert!(decode_sha256(b"tooshort").is_none());
     }
 
     #[test]
