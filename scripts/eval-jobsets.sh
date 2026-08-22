@@ -54,10 +54,10 @@ for branch in "${branches[@]}"; do
   git -C "$workdir/nixpkgs" checkout -q FETCH_HEAD
   entry=$(entry_point "$branch")
   echo "evaluating $branch ($entry)" >&2
+  # supportedSystems defaults in each branch mirror the Hydra jobset config
   nix-eval-jobs \
     --workers "$workers" \
     --gc-roots-dir "$workdir/gcroots" \
-    --arg supportedSystems '["x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin"]' \
     "$workdir/nixpkgs/$entry" |
     jq -r 'select(.error == null) | .outputs[]?' |
     sort -u | zstd -q -19 >"$out_dir/$branch.txt.zst"
