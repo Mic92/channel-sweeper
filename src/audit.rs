@@ -13,8 +13,8 @@ pub enum Status {
     Unknown,
 }
 
-/// Forward BFS from the roots with parent tracking; spot-check tool, the
-/// parent map is O(closure) memory.
+/// Forward BFS from the roots with parent tracking.
+/// Spot-check tool. The parent map is O(closure) memory.
 pub fn why(db: &Db, walk: &Walk, hash: &[u8; HASH_BYTES]) -> Result<Status> {
     let Some(id) = db.id_of(hash)? else {
         return Ok(Status::Unknown);

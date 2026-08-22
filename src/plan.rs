@@ -1,5 +1,5 @@
 //! Phase 5: stream inventory rows against the live sets into a plan.
-//! Filters partition the dead set; any subset is safe (specs/liveset.qnt).
+//! Filters partition the dead set. Any subset is safe (specs/liveset.qnt).
 
 use crate::db::{Action, Db, Reason};
 use crate::nixbase32::{decode_hash, decode_sha256, HASH_CHARS, SHA256_CHARS};

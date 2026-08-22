@@ -29,13 +29,15 @@ struct Cli {
 enum Cmd {
     /// Phase 1: enumerate channel bumps, apply retention, ingest store-paths
     FetchChannels {
-        /// must be an S3 endpoint (ListObjectsV2); the CloudFront domain
-        /// releases.nixos.org serves HTML instead
+        /// must be an S3 list endpoint, releases.nixos.org serves HTML
         #[arg(long, default_value = "https://nix-releases.s3.amazonaws.com")]
         releases_url: String,
         /// rolling retention window in days
         #[arg(long, default_value_t = 730)]
         window_days: i64,
+        /// ingest at most N bumps for testing, resumable
+        #[arg(long)]
+        max_bumps: Option<usize>,
     },
     /// Phase 2: import jobset eval outpaths (one /nix/store path per line)
     EvalJobsets {
@@ -52,7 +54,7 @@ enum Cmd {
         cache_url: String,
         #[arg(long, default_value_t = 256)]
         concurrency: usize,
-        /// stop after N narinfo fetches (dev; resumable)
+        /// stop after N narinfo fetches, resumable
         #[arg(long)]
         limit: Option<u64>,
         /// reset live sets and bitmaps, keep the narinfo cache
@@ -133,6 +135,7 @@ async fn main() -> Result<()> {
         Cmd::FetchChannels {
             releases_url,
             window_days,
+            max_bumps,
         } => {
             let client = Client::new();
             let bumps = channels::list_bumps(&client, &releases_url).await?;
@@ -144,7 +147,13 @@ async fn main() -> Result<()> {
                 kept.len()
             );
             let mut walk = Walk::load(&db)?;
+            let mut ingested = 0usize;
             for bump in bumps.iter().filter(|b| kept.contains(&b.key)) {
+                if max_bumps.is_some_and(|m| ingested >= m) {
+                    info!("stopping after {ingested} bumps (--max-bumps)");
+                    break;
+                }
+                ingested += 1;
                 let n = channels::ingest_bump(&db, &client, &releases_url, bump)
                     .await
                     .with_context(|| format!("ingesting {}", bump.key))?;

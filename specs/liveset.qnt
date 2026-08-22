@@ -134,7 +134,7 @@ module liveset {
     phase.in(PHASES),
   }
 
-  // roots and edges out of live stay covered; empty frontier => walk complete
+  // roots and edges out of live stay covered, so an empty frontier means the walk is complete
   val walkLemma = and {
     roots.subseteq(live.union(frontier)),
     live.forall(h => edges(h).subseteq(live.union(frontier))),

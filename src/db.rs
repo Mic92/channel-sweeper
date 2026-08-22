@@ -58,7 +58,7 @@ fn decode_plan(v: &[u8]) -> Option<(Action, Reason, u64, i64)> {
     Some((action, reason, size, mtime))
 }
 
-/// Cached narinfo; `None` entries in the CF are negative (404) records.
+/// Cached narinfo. `None` entries in the CF are negative (404) records.
 #[derive(Debug, PartialEq, Clone)]
 pub struct NarinfoRec {
     pub file_hash: [u8; 32],

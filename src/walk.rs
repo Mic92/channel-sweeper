@@ -1,5 +1,5 @@
 //! Phase 3: resumable parallel BFS over narinfo references.
-//! `visited` = processed incl. 404s; `live` = exists and reachable.
+//! `visited` means processed incl. 404s. `live` means exists and reachable.
 
 use crate::db::{Db, NarinfoRec};
 use crate::fetch::NarinfoFetch;
@@ -225,7 +225,7 @@ mod tests {
     async fn walks_closure_with_missing_and_resume() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let db = Arc::new(Db::open(dir.path())?);
-        // graph: a -> b -> c, b -> missing m; d unreachable
+        // graph: a -> b -> c and b -> missing m
         let (a, b, c, m) = (hash(1), hash(2), hash(3), hash(4));
         let mut narinfos = HashMap::new();
         narinfos.insert(encode_hash(&a), narinfo_text(&a, &[b]));

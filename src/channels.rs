@@ -96,7 +96,7 @@ pub async fn list_bumps(client: &Client, base: &str) -> Result<Vec<Bump>> {
     Ok(bumps)
 }
 
-/// Downloads and ingests one bump's store-paths.xz; returns outpath count.
+/// Downloads and ingests one bump's store-paths.xz. Returns the outpath count.
 pub async fn ingest_bump(db: &Db, client: &Client, base: &str, bump: &Bump) -> Result<usize> {
     let root_key = format!("channel/{}/{}", bump.channel, bump.release);
     if let Some(r) = db.root(&root_key)? {
