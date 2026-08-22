@@ -33,74 +33,42 @@ plus final release bumps, older than 2 years):
 | Batch Operations + PUT tagging | ~$6 per M objects |
 | Bulk restore from Deep Archive | $2.50 per TB, up to 48 h |
 
-## Scenarios
+## Two decisions
 
-### A. Do nothing
+Every sweep makes the same two independent choices. All variants use
+the same reachability walk and plan, clients always see clean cache
+misses, and "keep" always means Deep Archive.
 
-$5,000/month, growing with every channel bump. Intelligent-Tiering has
-already moved cold data to its cheapest tier ($4/TB). It can never
-delete anything and charges monitoring rent per object forever.
+**Decision 1: dead nars >= 1 MB (~42 M objects, ~500 TB)**
 
-### B. Archive + delete markers
-
-Move the archive set to Deep Archive and put delete markers on the
-delete set via free DeleteObjects calls. Nar bytes remain restorable
-indefinitely (bulk restore, up to 48 h, $2.50/TB), delete-marked bytes
-stay as noncurrent versions as long as no expiry rule runs. Clients see
-clean cache misses for everything. Tagging selects the archive set: a
-lifecycle rule cannot target a key list, so a Batch job tags it, the
-rule transitions it, and a second Batch job removes the tags afterwards
-(tag storage would otherwise rent ~$27/month).
-
-| | |
-|---|---|
-| One-time | ~$2,650 (tag $250 + transition $2,100 + untag $250 + walk GETs $40) |
-| Saves | ~$1,600/month (storage $1,500 + monitoring $100), hidden small objects still bill until C |
-| Payback | ~6 weeks |
-| Risk | none, everything recoverable |
-
-### C. Full delete
-
-Expire the noncurrent versions behind the delete markers (and possibly
-delete the archive set instead of transitioning it). Only this step
-destroys bytes.
-
-| | |
-|---|---|
-| Saves on top of C | ~$800/month (small-object storage $400 + monitoring $400) |
-| Also deleting the archive set | further ~$500/month, skips the $2,100 transition |
-| Risk | permanent, no recovery after the expiry runs |
-
-### D. Pack small objects into archives
-
-Download the delete set, pack it into ~4 GB tar shards by hash prefix,
-upload the shards straight to Deep Archive, delete the originals. An
-index (key to shard and offset) lives in the sweeper database. Ranged
-restores can recover single objects without thawing a whole shard.
-
-| | |
-|---|---|
-| One-time | ~$750 (GETs $560 + EC2 days + uploads) |
-| Saves | ~$2,400/month (as C) minus $40/month DA storage |
-| Risk | none for bytes, but the packing pipeline is new code |
-
-### E. Delete without archiving
-
-Same reachability walk and plan as C, but the big nars are deleted like
-everything else instead of transitioning to Deep Archive.
-
-| | |
-|---|---|
-| One-time | ~$40 (walk GETs only, no tagging, no transition) |
-| Saves on top of C | ~$500/month Deep Archive storage |
-| Risk | dead nar bytes unrecoverable once the expiry runs |
-
-## Summary
-
-| Scenario | One-time | Monthly after | Bill after |
+| Choice | One-time | Costs after | Recovery |
 |---|---|---|---|
-| A. nothing | $0 | $0 saved | $5,000 |
-| B. archive + delete markers | ~$2,650 | ~$1,600 saved | ~$3,400 |
-| C. B + expiry | ~$2,650 | ~$2,400 saved | ~$2,600 |
-| D. C + packed archives | ~$3,400 | ~$2,360 saved | ~$2,650 |
-| E. delete, no archive | ~$40 | ~$2,900 saved | ~$2,100 |
+| keep in Deep Archive | ~$2,600 (tag + transition + untag) | ~$500/month | bulk restore, 48 h |
+| delete | $0 | $0 | none |
+
+Keeping needs tagging: a lifecycle rule cannot target a key list, so a
+Batch job tags the set, the rule transitions it, and a second job
+removes the tags.
+
+**Decision 2: dead small objects (~1.4 B objects, ~40 TB)**
+
+| Choice | One-time | Costs after | Recovery |
+|---|---|---|---|
+| hide only (delete markers, no expiry) | $0 | ~$800/month unchanged | trivial, remove marker |
+| pack to Deep Archive, then delete | ~$750 (GETs + EC2 days) | ~$40/month | ranged restore from tar shard |
+| delete | $0 | $0 | none |
+
+Deletes are free DeleteObjects calls. Packing downloads the set once
+and writes ~4 GB tar shards to Deep Archive with a key-to-shard index
+in the sweeper database.
+
+## Combinations
+
+Baseline: ~$5,000/month, growing. Walk one-time cost (~$40) included.
+
+| Nars >= 1 MB | Small objects | One-time | Bill after |
+|---|---|---|---|
+| - | - (do nothing) | $0 | $5,000 |
+| keep | hide only | ~$2,650 | ~$3,400 |
+| keep | pack | ~$3,400 | ~$2,650 |
+| delete | delete | ~$40 | ~$2,100 |
