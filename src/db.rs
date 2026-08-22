@@ -9,7 +9,7 @@ use rocksdb::{
 use std::path::Path;
 use std::sync::Mutex;
 
-pub const HASH_BYTES: usize = 20;
+pub use crate::nixbase32::HASH_BYTES;
 
 const CFS: &[&str] = &[
     "roots",
@@ -17,6 +17,7 @@ const CFS: &[&str] = &[
     "id2hash",
     "narinfo",
     "live_drvs",
+    "live_nars",
     "plan",
     "exec",
     "meta",
@@ -25,6 +26,36 @@ const CFS: &[&str] = &[
 pub struct Db {
     db: DB,
     next_id: Mutex<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    Archive,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reason {
+    Unreachable,
+    OrphanNar,
+    AgedOut,
+}
+
+fn decode_plan(v: &[u8]) -> Option<(Action, Reason, u64, i64)> {
+    let action = match v.first()? {
+        0 => Action::Archive,
+        1 => Action::Delete,
+        _ => return None,
+    };
+    let reason = match v.get(1)? {
+        0 => Reason::Unreachable,
+        1 => Reason::OrphanNar,
+        2 => Reason::AgedOut,
+        _ => return None,
+    };
+    let size = u64::from_le_bytes(v.get(2..10)?.try_into().ok()?);
+    let mtime = i64::from_le_bytes(v.get(10..18)?.try_into().ok()?);
+    Some((action, reason, size, mtime))
 }
 
 /// Cached narinfo; `None` entries in the CF are negative (404) records.
@@ -119,8 +150,12 @@ impl Db {
         let cfs = CFS
             .iter()
             .map(|n| ColumnFamilyDescriptor::new(*n, options()));
-        let db = DB::open_cf_descriptors(&options(), path, cfs)
-            .with_context(|| format!("opening rocksdb at {}", path.display()))?;
+        let db = DB::open_cf_descriptors(&options(), path, cfs).with_context(|| {
+            format!(
+                "opening rocksdb at {} (is another channel-sweeper running?)",
+                path.display()
+            )
+        })?;
         let next_id = match db.get_cf(db.cf_handle("meta").unwrap(), b"next_id")? {
             Some(v) => u64::from_le_bytes(v.as_slice().try_into()?),
             None => 0,
@@ -192,6 +227,85 @@ impl Db {
         Ok(self.db.put_cf(self.cf("live_drvs"), hash, [])?)
     }
 
+    pub fn is_live_drv(&self, hash: &[u8; HASH_BYTES]) -> Result<bool> {
+        Ok(self.db.get_cf(self.cf("live_drvs"), hash)?.is_some())
+    }
+
+    pub fn add_live_nar(&self, file_hash: &[u8; 32]) -> Result<()> {
+        Ok(self.db.put_cf(self.cf("live_nars"), file_hash, [])?)
+    }
+
+    pub fn is_live_nar(&self, file_hash: &[u8; 32]) -> Result<bool> {
+        Ok(self.db.get_cf(self.cf("live_nars"), file_hash)?.is_some())
+    }
+
+    /// Start a fresh generation: live drv/nar sets are rebuilt by the walk.
+    pub fn clear_live_sets(&mut self) -> Result<()> {
+        for name in ["live_drvs", "live_nars"] {
+            self.db.drop_cf(name)?;
+            self.db.create_cf(name, &options())?;
+        }
+        Ok(())
+    }
+
+    pub fn put_plan(
+        &self,
+        key: &str,
+        action: Action,
+        reason: Reason,
+        size: u64,
+        mtime: i64,
+    ) -> Result<()> {
+        let mut v = vec![
+            match action {
+                Action::Archive => 0u8,
+                Action::Delete => 1,
+            },
+            match reason {
+                Reason::Unreachable => 0u8,
+                Reason::OrphanNar => 1,
+                Reason::AgedOut => 2,
+            },
+        ];
+        v.extend_from_slice(&size.to_le_bytes());
+        v.extend_from_slice(&mtime.to_le_bytes());
+        Ok(self.db.put_cf(self.cf("plan"), key, v)?)
+    }
+
+    pub fn plan_len(&self) -> u64 {
+        self.db
+            .iterator_cf(self.cf("plan"), IteratorMode::Start)
+            .count() as u64
+    }
+
+    pub fn plan_entry(&self, key: &str) -> Result<Option<(Action, Reason, u64, i64)>> {
+        match self.db.get_cf(self.cf("plan"), key)? {
+            None => Ok(None),
+            Some(v) => decode_plan(&v)
+                .map(Some)
+                .ok_or_else(|| anyhow!("corrupt plan entry {key}")),
+        }
+    }
+
+    pub fn plan_iter(
+        &self,
+    ) -> impl Iterator<Item = Result<(String, Action, Reason, u64, i64)>> + '_ {
+        self.db
+            .iterator_cf(self.cf("plan"), IteratorMode::Start)
+            .map(|kv| {
+                let (k, v) = kv?;
+                let key = String::from_utf8(k.to_vec())?;
+                let (a, r, size, mtime) =
+                    decode_plan(&v).ok_or_else(|| anyhow!("corrupt plan entry {key}"))?;
+                Ok((key, a, r, size, mtime))
+            })
+    }
+
+    pub fn clear_plan(&mut self) -> Result<()> {
+        self.db.drop_cf("plan")?;
+        Ok(self.db.create_cf("plan", &options())?)
+    }
+
     pub fn root(&self, key: &str) -> Result<Option<RootRec>> {
         match self.db.get_cf(self.cf("roots"), key)? {
             None => Ok(None),
@@ -223,6 +337,19 @@ impl Db {
 
     pub fn put_meta(&self, key: &str, value: &[u8]) -> Result<()> {
         Ok(self.db.put_cf(self.cf("meta"), key, value)?)
+    }
+
+    /// Atomic multi-key meta update (consistent walk checkpoints).
+    pub fn put_metas(&self, entries: &[(&str, &[u8])]) -> Result<()> {
+        let mut wb = WriteBatch::default();
+        for (k, v) in entries {
+            wb.put_cf(self.cf("meta"), k, v);
+        }
+        Ok(self.db.write(wb)?)
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<()> {
+        Ok(self.db.delete_cf(self.cf("meta"), key)?)
     }
 
     pub fn next_id(&self) -> u64 {

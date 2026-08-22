@@ -50,7 +50,8 @@ pub struct NarInfo {
     pub file_size: u64,
 }
 
-fn path_hash(p: &str) -> Option<[u8; HASH_BYTES]> {
+/// Accepts `<hash>`, `<hash>-name`, or `/nix/store/<hash>-name`.
+pub fn path_hash(p: &str) -> Option<[u8; HASH_BYTES]> {
     let p = p.strip_prefix("/nix/store/").unwrap_or(p);
     decode_hash(p.as_bytes().get(..HASH_CHARS)?)
 }

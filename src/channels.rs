@@ -2,7 +2,8 @@
 //! store-paths.xz outpath lists as roots.
 
 use crate::db::{Db, RootRec};
-use crate::nixbase32::{decode_hash, HASH_CHARS};
+use crate::narinfo::path_hash;
+use crate::util::urlencode;
 use anyhow::{bail, Context, Result};
 use chrono::DateTime;
 use reqwest::Client;
@@ -25,7 +26,9 @@ pub struct Bump {
 pub fn classify(key: &str, mtime: i64) -> Option<Bump> {
     let rest = key.strip_suffix("/store-paths.xz")?;
     let (channel, release) = rest.rsplit_once('/')?;
-    if !(channel.starts_with("nixos/") || channel == "nixpkgs") {
+    if !(channel.starts_with("nixos/") || channel == "nixpkgs" || channel.starts_with("nixpkgs/"))
+        || channel.matches('/').count() > 1
+    {
         return None;
     }
     Some(Bump {
@@ -73,7 +76,7 @@ pub async fn list_bumps(client: &Client, base: &str) -> Result<Vec<Bump>> {
             let mut url = format!("{base}/?list-type=2&prefix={prefix}");
             if let Some(t) = &token {
                 url.push_str("&continuation-token=");
-                url.push_str(&urlencode(t));
+                url.push_str(&urlencode(t, b""));
             }
             let body = client
                 .get(&url)
@@ -91,18 +94,6 @@ pub async fn list_bumps(client: &Client, base: &str) -> Result<Vec<Bump>> {
         }
     }
     Ok(bumps)
-}
-
-fn urlencode(s: &str) -> String {
-    s.bytes()
-        .flat_map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                vec![b as char]
-            } else {
-                format!("%{b:02X}").chars().collect()
-            }
-        })
-        .collect()
 }
 
 /// Downloads and ingests one bump's store-paths.xz; returns outpath count.
@@ -128,11 +119,7 @@ pub async fn ingest_bump(db: &Db, client: &Client, base: &str, bump: &Bump) -> R
         .with_context(|| format!("decompressing {url}"))?;
     let mut ids = Vec::new();
     for line in text.lines().filter(|l| !l.is_empty()) {
-        let hash = line
-            .strip_prefix("/nix/store/")
-            .and_then(|p| p.as_bytes().get(..HASH_CHARS))
-            .and_then(decode_hash);
-        match hash {
+        match path_hash(line) {
             Some(h) => ids.push(db.intern(&h)?),
             None => bail!("bad store path {line:?} in {url}"),
         }
@@ -163,6 +150,13 @@ mod tests {
         assert!(classify("foo/bar/store-paths.xz", 5).is_none());
         let b = classify("nixpkgs/nixpkgs-26.05pre2/store-paths.xz", 5).unwrap();
         assert_eq!(b.channel, "nixpkgs");
+        let b = classify(
+            "nixpkgs/24.05-darwin/nixpkgs-darwin-24.05pre630175.1a7abfa62e8a/store-paths.xz",
+            5,
+        )
+        .unwrap();
+        assert_eq!(b.channel, "nixpkgs/24.05-darwin");
+        assert!(classify("nixos/24.05/foo/bar/store-paths.xz", 5).is_none());
     }
 
     #[test]

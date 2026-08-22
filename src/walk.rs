@@ -1,7 +1,5 @@
 //! Phase 3: resumable parallel BFS over narinfo references.
-//!
-//! `visited` = processed (incl. 404s), `live` = exists and reachable.
-//! Both are roaring bitmaps over dense ids, checkpointed into `meta`.
+//! `visited` = processed incl. 404s; `live` = exists and reachable.
 
 use crate::db::{Db, NarinfoRec};
 use crate::fetch::NarinfoFetch;
@@ -29,15 +27,15 @@ pub struct Walk {
 
 fn load_bitmap(db: &Db, key: &str) -> Result<RoaringTreemap> {
     Ok(match db.meta(key)? {
-        Some(v) => RoaringTreemap::deserialize_from(&v[..])?,
-        None => RoaringTreemap::new(),
+        Some(v) if !v.is_empty() => RoaringTreemap::deserialize_from(&v[..])?,
+        _ => RoaringTreemap::new(),
     })
 }
 
-fn store_bitmap(db: &Db, key: &str, bm: &RoaringTreemap) -> Result<()> {
+fn to_bytes(bm: &RoaringTreemap) -> Result<Vec<u8>> {
     let mut v = Vec::with_capacity(bm.serialized_size());
     bm.serialize_into(&mut v)?;
-    db.put_meta(key, &v)
+    Ok(v)
 }
 
 impl Walk {
@@ -50,9 +48,16 @@ impl Walk {
     }
 
     pub fn checkpoint(&self, db: &Db) -> Result<()> {
-        store_bitmap(db, "walk:visited", &self.visited)?;
-        store_bitmap(db, "walk:live", &self.live)?;
-        store_bitmap(db, "walk:frontier", &self.frontier)
+        let (v, l, f) = (
+            to_bytes(&self.visited)?,
+            to_bytes(&self.live)?,
+            to_bytes(&self.frontier)?,
+        );
+        db.put_metas(&[
+            ("walk:visited", &v),
+            ("walk:live", &l),
+            ("walk:frontier", &f),
+        ])
     }
 
     /// Seed the frontier from all currently-kept roots.
@@ -95,11 +100,11 @@ impl Walk {
             }
             let batch: Vec<u64> = self.frontier.iter().take(concurrency * 4).collect();
 
-            // resolve locally cached records first (pure RocksDB, no network)
             let mut need_fetch = Vec::new();
             for &id in &batch {
                 match db.narinfo(id)? {
                     Some(Some(rec)) => {
+                        db.add_live_nar(&rec.file_hash)?;
                         self.process(id, &rec);
                         stats.cached += 1;
                     }
@@ -155,6 +160,7 @@ impl Walk {
                             refs,
                         };
                         db.put_narinfo(id, Some(&rec))?;
+                        db.add_live_nar(&rec.file_hash)?;
                         self.process(id, &rec);
                     }
                 }

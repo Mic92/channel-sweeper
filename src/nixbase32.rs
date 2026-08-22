@@ -63,21 +63,22 @@ pub fn decode_sha256(s: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
-pub fn encode_hash(hash: &[u8; HASH_BYTES]) -> String {
-    let mut s = String::with_capacity(HASH_CHARS);
-    for n in (0..HASH_CHARS).rev() {
+pub fn encode(hash: &[u8]) -> String {
+    let chars = (hash.len() * 8).div_ceil(5);
+    let mut s = String::with_capacity(chars);
+    for n in (0..chars).rev() {
         let b = n * 5;
         let i = b / 8;
         let j = b % 8;
-        let c = (hash[i] >> j) as u16
-            | if i + 1 < HASH_BYTES {
-                (hash[i + 1] as u16) << (8 - j)
-            } else {
-                0
-            };
+        let c = hash.get(i).map_or(0, |&x| x >> j) as u16
+            | hash.get(i + 1).map_or(0, |&x| (x as u16) << (8 - j));
         s.push(ALPHABET[(c & 0x1f) as usize] as char);
     }
     s
+}
+
+pub fn encode_hash(hash: &[u8; HASH_BYTES]) -> String {
+    encode(hash)
 }
 
 #[cfg(test)]

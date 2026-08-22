@@ -1,8 +1,13 @@
+pub mod audit;
 pub mod channels;
 pub mod db;
+pub mod execute;
 pub mod fetch;
+pub mod inventory;
 pub mod narinfo;
 pub mod nixbase32;
+pub mod plan;
 pub mod retention;
+pub mod util;
 pub mod varint;
 pub mod walk;

@@ -4,10 +4,12 @@
 use crate::channels::Bump;
 use std::collections::{HashMap, HashSet};
 
-/// `nixos/24.05`, `nixos/24.05-small` — but not `nixos/unstable`, `nixpkgs`.
+/// `nixos/24.05`, `nixos/24.05-small`, `nixpkgs/24.05-darwin` — but not
+/// `nixos/unstable`, `nixpkgs`.
 pub fn is_release_channel(channel: &str) -> bool {
     channel
         .strip_prefix("nixos/")
+        .or_else(|| channel.strip_prefix("nixpkgs/"))
         .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
 }
 
@@ -80,5 +82,6 @@ mod tests {
         assert!(!is_release_channel("nixos/unstable"));
         assert!(!is_release_channel("nixos/unstable-small"));
         assert!(!is_release_channel("nixpkgs"));
+        assert!(is_release_channel("nixpkgs/24.05-darwin"));
     }
 }

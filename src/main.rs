@@ -1,9 +1,11 @@
 use anyhow::{bail, Context, Result};
 use channel_sweeper::db::{Db, RootRec};
 use channel_sweeper::fetch::HttpFetch;
-use channel_sweeper::nixbase32::{decode_hash, HASH_CHARS};
+use channel_sweeper::narinfo::{path_hash, Compression};
+use channel_sweeper::nixbase32::encode_hash;
+use channel_sweeper::plan::{Filters, Row};
 use channel_sweeper::walk::Walk;
-use channel_sweeper::{channels, retention};
+use channel_sweeper::{audit, channels, execute, inventory, plan, retention};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use reqwest::Client;
@@ -27,7 +29,9 @@ struct Cli {
 enum Cmd {
     /// Phase 1: enumerate channel bumps, apply retention, ingest store-paths
     FetchChannels {
-        #[arg(long, default_value = "https://releases.nixos.org")]
+        /// must be an S3 endpoint (ListObjectsV2); the CloudFront domain
+        /// releases.nixos.org serves HTML instead
+        #[arg(long, default_value = "https://nix-releases.s3.amazonaws.com")]
         releases_url: String,
         /// rolling retention window in days
         #[arg(long, default_value_t = 730)]
@@ -51,7 +55,50 @@ enum Cmd {
         /// stop after N narinfo fetches (dev; resumable)
         #[arg(long)]
         limit: Option<u64>,
+        /// reset live sets and bitmaps, keep the narinfo cache
+        #[arg(long)]
+        new_generation: bool,
     },
+    /// Phase 5: diff inventory against the live set into a partitioned plan
+    Plan {
+        /// inventory parquet file(s) or a directory of them
+        #[arg(long, conflicts_with = "inventory_csv")]
+        inventory_parquet: Option<PathBuf>,
+        /// inventory rows as `key,size,mtime-epoch` lines (dev)
+        #[arg(long)]
+        inventory_csv: Option<PathBuf>,
+        /// only plan objects last modified more than this many days ago
+        #[arg(long, default_value_t = 7)]
+        older_than_days: i64,
+        /// only plan keys with this prefix, e.g. nar/
+        #[arg(long)]
+        prefix: Option<String>,
+        /// stop after planning this many objects (smoke tests)
+        #[arg(long)]
+        max_objects: Option<u64>,
+        /// nars >= this many bytes are archived instead of deleted
+        #[arg(long, default_value_t = 1 << 20)]
+        archive_threshold: u64,
+        /// age-out window for log/ and debuginfo/ in days
+        #[arg(long, default_value_t = 730)]
+        window_days: i64,
+        /// plan even though the live set is empty (whole inventory is dead)
+        #[arg(long)]
+        allow_empty_live: bool,
+    },
+    /// Phase 6: emit Batch Operations tagging manifests from the plan
+    Execute {
+        #[arg(long, default_value = "nix-cache")]
+        bucket: String,
+        #[arg(long)]
+        account: String,
+        #[arg(long, default_value = "manifests")]
+        out_dir: PathBuf,
+    },
+    /// Explain why a store hash is live or dead
+    Audit { hash: String },
+    /// Print the undo commands for an archived/deleted store path
+    Restore { hash: String },
     /// Show progress counters
     Status,
 }
@@ -62,7 +109,25 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
     let cli = Cli::parse();
-    let db = Arc::new(Db::open(&cli.db)?);
+    let mut db = Db::open(&cli.db)?;
+    match &cli.cmd {
+        Cmd::WalkClosure {
+            new_generation: true,
+            ..
+        } => {
+            db.clear_live_sets()?;
+            for key in ["walk:visited", "walk:live", "walk:frontier"] {
+                db.put_meta(key, &[])?;
+            }
+            info!("new generation: cleared live sets and bitmaps");
+        }
+        Cmd::Plan { .. } => {
+            db.clear_plan()?;
+            db.delete_meta("plan:fingerprint")?;
+        }
+        _ => {}
+    }
+    let db = Arc::new(db);
 
     match cli.cmd {
         Cmd::FetchChannels {
@@ -96,11 +161,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("reading {}", import.display()))?;
             let mut ids = Vec::new();
             for line in text.lines().filter(|l| !l.is_empty()) {
-                let hash = line
-                    .strip_prefix("/nix/store/")
-                    .and_then(|p| p.as_bytes().get(..HASH_CHARS))
-                    .and_then(decode_hash);
-                match hash {
+                match path_hash(line) {
                     Some(h) => ids.push(db.intern(&h)?),
                     None => bail!("bad store path {line:?}"),
                 }
@@ -122,9 +183,13 @@ async fn main() -> Result<()> {
             cache_url,
             concurrency,
             limit,
+            ..
         } => {
             let fetcher = Arc::new(HttpFetch::new(&cache_url)?);
             let mut walk = Walk::load(&db)?;
+            if walk.frontier.is_empty() && walk.visited.is_empty() {
+                bail!("nothing to walk: seed roots with fetch-channels or eval-jobsets first");
+            }
             let stats = walk.run(&db, fetcher, concurrency, limit).await?;
             info!(
                 "walk done: {} fetched, {} cached, {} missing; {} live, {} frontier left",
@@ -134,6 +199,130 @@ async fn main() -> Result<()> {
                 walk.live.len(),
                 walk.frontier.len()
             );
+        }
+        Cmd::Plan {
+            inventory_parquet,
+            inventory_csv,
+            older_than_days,
+            prefix,
+            max_objects,
+            archive_threshold,
+            window_days,
+            allow_empty_live,
+        } => {
+            let walk = Walk::load(&db)?;
+            if !walk.frontier.is_empty() {
+                bail!(
+                    "walk not finished: {} frontier entries left",
+                    walk.frontier.len()
+                );
+            }
+            if walk.live.is_empty() && !allow_empty_live {
+                bail!(
+                    "live set is empty: everything in the inventory would be planned dead.\n\
+                     Run fetch-channels/eval-jobsets and walk-closure first,\n\
+                     or pass --allow-empty-live if this is intentional."
+                );
+            }
+            let now = Utc::now().timestamp();
+            let f = Filters {
+                older_than: now - older_than_days * 24 * 3600,
+                prefix,
+                max_objects,
+                archive_threshold,
+                aged_cutoff: now - window_days * 24 * 3600,
+            };
+            let s = match (&inventory_parquet, &inventory_csv) {
+                (Some(path), _) => {
+                    let files = if path.is_dir() {
+                        let mut v: Vec<_> = fs::read_dir(path)?
+                            .filter_map(|e| e.ok().map(|e| e.path()))
+                            .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+                            .collect();
+                        v.sort();
+                        v
+                    } else {
+                        vec![path.clone()]
+                    };
+                    let mut rows: Box<dyn Iterator<Item = Result<Row>>> =
+                        Box::new(std::iter::empty());
+                    for file in &files {
+                        rows = Box::new(rows.chain(inventory::read_parquet(file)?));
+                    }
+                    plan::run(&db, &walk, rows, &f)?
+                }
+                (None, Some(csv)) => plan::run(&db, &walk, inventory::read_csv(csv)?, &f)?,
+                (None, None) => bail!("need --inventory-parquet or --inventory-csv"),
+            };
+            db.put_meta("plan:fingerprint", execute::fingerprint(&db)?.as_bytes())?;
+            println!(
+                "planned {} objects / {} bytes ({} archived / {} bytes)",
+                s.planned, s.planned_bytes, s.archive, s.archive_bytes
+            );
+            for (class, (n, bytes)) in &s.by_class {
+                println!("  {class}: {n} objects, {bytes} bytes");
+            }
+            println!(
+                "live: {}, filtered: {}, unclassified: {}",
+                s.live, s.filtered, s.unknown_keys
+            );
+        }
+        Cmd::Execute {
+            bucket,
+            account,
+            out_dir,
+        } => {
+            let m = execute::emit_manifests(&db, &bucket, &out_dir)?;
+            println!(
+                "archive: {} objects / {} bytes\ndelete:  {} objects / {} bytes",
+                m.archive, m.archive_bytes, m.delete, m.delete_bytes
+            );
+            println!("{}", execute::job_instructions(&bucket, &account, &out_dir));
+        }
+        Cmd::Audit { hash } => {
+            let h = path_hash(&hash)
+                .context("invalid store hash (expected <32-char-hash>[-name] or /nix/store/...)")?;
+            let hash = encode_hash(&h);
+            let walk = Walk::load(&db)?;
+            match audit::why(&db, &walk, &h)? {
+                audit::Status::Live { root, chain } => {
+                    println!("live via {root}");
+                    for c in chain {
+                        println!("  {c}");
+                    }
+                }
+                audit::Status::Missing404 => println!("missing: narinfo 404, negative-cached"),
+                audit::Status::Dead => println!("dead: not reachable from any root"),
+                audit::Status::Unknown => println!("unknown: hash never seen"),
+            }
+            if let Some((action, reason, size, mtime)) =
+                db.plan_entry(&format!("{hash}.narinfo"))?
+            {
+                println!("planned: {action:?} ({reason:?}), {size} bytes, mtime {mtime}");
+            }
+        }
+        Cmd::Restore { hash } => {
+            let h = path_hash(&hash)
+                .context("invalid store hash (expected <32-char-hash>[-name] or /nix/store/...)")?;
+            let hash = encode_hash(&h);
+            let id = db.id_of(&h)?.context("hash never seen")?;
+            let rec = db
+                .narinfo(id)?
+                .flatten()
+                .context("no cached narinfo for hash")?;
+            let nar = format!(
+                "nar/{}{}",
+                channel_sweeper::nixbase32::encode(&rec.file_hash),
+                Compression::from_u8(rec.compression).nar_suffix()
+            );
+            println!("# restore nar from Deep Archive (bulk, <=48h), then:");
+            println!("aws s3api restore-object --bucket nix-cache --key {nar} --restore-request 'Days=7,GlacierJobParameters={{Tier=Bulk}}'");
+            println!("aws s3 cp s3://nix-cache/{nar} s3://nix-cache/{nar} --storage-class STANDARD --force-glacier-transfer");
+            println!("aws s3api delete-object-tagging --bucket nix-cache --key {nar}");
+            println!("# drop delete markers of the metadata (within 30d):");
+            for key in [format!("{hash}.narinfo"), format!("{hash}.ls")] {
+                println!("aws s3api list-object-versions --bucket nix-cache --prefix {key} # then delete-object --version-id <marker>");
+            }
         }
         Cmd::Status => {
             let walk = Walk::load(&db)?;
@@ -149,6 +338,7 @@ async fn main() -> Result<()> {
             println!("visited:    {}", walk.visited.len());
             println!("live:       {}", walk.live.len());
             println!("frontier:   {}", walk.frontier.len());
+            println!("planned:    {}", db.plan_len());
         }
     }
     Ok(())
