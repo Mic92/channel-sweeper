@@ -39,9 +39,13 @@ INFO stopping after 3 bumps (--max-bumps)
 
 Imports outpaths from a `nix-eval-jobs` run on another machine. Covers
 builds not yet referenced by any channel bump.
+[`scripts/eval-jobsets.sh`](scripts/eval-jobsets.sh) discovers the
+active branches, evaluates their release jobsets, and writes one
+zstd-compressed list per branch. Plain and zstd files are both accepted.
 
 ```console
-$ channel-sweeper eval-jobsets --import outpaths.txt --name nixos-unstable
+$ scripts/eval-jobsets.sh --out-dir outpaths   # on a 64+ GB machine
+$ channel-sweeper eval-jobsets --import outpaths/nixos-unstable.txt.zst --name nixos-unstable
 INFO jobset/nixos-unstable: 3 outpaths
 ```
 

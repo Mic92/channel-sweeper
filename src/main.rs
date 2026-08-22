@@ -147,13 +147,12 @@ async fn main() -> Result<()> {
                 kept.len()
             );
             let mut walk = Walk::load(&db)?;
-            let mut ingested = 0usize;
-            for bump in bumps.iter().filter(|b| kept.contains(&b.key)) {
+            let kept_bumps = bumps.iter().filter(|b| kept.contains(&b.key));
+            for (ingested, bump) in kept_bumps.enumerate() {
                 if max_bumps.is_some_and(|m| ingested >= m) {
                     info!("stopping after {ingested} bumps (--max-bumps)");
                     break;
                 }
-                ingested += 1;
                 let n = channels::ingest_bump(&db, &client, &releases_url, bump)
                     .await
                     .with_context(|| format!("ingesting {}", bump.key))?;
@@ -166,8 +165,7 @@ async fn main() -> Result<()> {
             walk.checkpoint(&db)?;
         }
         Cmd::EvalJobsets { import, name } => {
-            let text = fs::read_to_string(&import)
-                .with_context(|| format!("reading {}", import.display()))?;
+            let text = channel_sweeper::util::read_text(&import)?;
             let mut ids = Vec::new();
             for line in text.lines().filter(|l| !l.is_empty()) {
                 match path_hash(line) {
