@@ -98,6 +98,17 @@ restores can recover single objects without thawing a whole shard.
 | Saves | ~$2,400/month (as D) minus $40/month DA storage |
 | Risk | none for bytes, but the packing pipeline is new code |
 
+### F. Delete without archiving
+
+Same reachability walk and plan as D, but the big nars are deleted like
+everything else instead of transitioning to Deep Archive.
+
+| | |
+|---|---|
+| One-time | ~$40 (walk GETs only, no tagging, no transition) |
+| Saves on top of D | ~$500/month Deep Archive storage |
+| Risk | dead nar bytes unrecoverable once the expiry runs |
+
 ## Summary
 
 | Scenario | One-time | Monthly after | Bill after |
@@ -107,3 +118,4 @@ restores can recover single objects without thawing a whole shard.
 | C. B + delete markers | ~$2,650 | ~$1,600 saved | ~$3,400 |
 | D. C + expiry | ~$2,650 | ~$2,400 saved | ~$2,600 |
 | E. D + packed archives | ~$3,400 | ~$2,360 saved | ~$2,650 |
+| F. delete, no archive | ~$40 | ~$2,900 saved | ~$2,100 |
