@@ -6,6 +6,7 @@ pub mod fetch;
 pub mod inventory;
 pub mod narinfo;
 pub mod nixbase32;
+pub mod pack;
 pub mod plan;
 pub mod retention;
 pub mod util;

@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 parquet = { version = "56", default-features = false, features = ["arrow", "snap", "zstd"] }
 roaring = "0.10"
+tar = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 rocksdb = "0.23"
 tempfile = "3"

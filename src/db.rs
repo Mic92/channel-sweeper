@@ -18,6 +18,7 @@ const CFS: &[&str] = &[
     "narinfo",
     "live_drvs",
     "live_nars",
+    "pack",
     "plan",
     "exec",
     "meta",
@@ -304,6 +305,53 @@ impl Db {
     pub fn clear_plan(&mut self) -> Result<()> {
         self.db.drop_cf("plan")?;
         Ok(self.db.create_cf("plan", &options())?)
+    }
+
+    pub fn plan_iter_from(
+        &self,
+        after: &str,
+    ) -> impl Iterator<Item = Result<(String, Action, Reason, u64, i64)>> + '_ {
+        let mode = IteratorMode::From(after.as_bytes(), rocksdb::Direction::Forward);
+        let skip = after.to_string();
+        self.db
+            .iterator_cf(self.cf("plan"), mode)
+            .filter_map(move |kv| {
+                let (k, v) = match kv {
+                    Ok(kv) => kv,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                let key = match String::from_utf8(k.to_vec()) {
+                    Ok(k) => k,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                if key == skip {
+                    return None;
+                }
+                match decode_plan(&v) {
+                    Some((a, r, size, mtime)) => Some(Ok((key, a, r, size, mtime))),
+                    None => Some(Err(anyhow!("corrupt plan entry {key}"))),
+                }
+            })
+    }
+
+    /// Pack index entry: object location inside a tar shard.
+    pub fn put_pack(&self, key: &str, shard: u32, offset: u64, size: u64) -> Result<()> {
+        let mut v = shard.to_le_bytes().to_vec();
+        v.extend_from_slice(&offset.to_le_bytes());
+        v.extend_from_slice(&size.to_le_bytes());
+        Ok(self.db.put_cf(self.cf("pack"), key, v)?)
+    }
+
+    pub fn pack_entry(&self, key: &str) -> Result<Option<(u32, u64, u64)>> {
+        match self.db.get_cf(self.cf("pack"), key)? {
+            None => Ok(None),
+            Some(v) => {
+                let shard = u32::from_le_bytes(v.get(0..4).context("corrupt pack")?.try_into()?);
+                let offset = u64::from_le_bytes(v.get(4..12).context("corrupt pack")?.try_into()?);
+                let size = u64::from_le_bytes(v.get(12..20).context("corrupt pack")?.try_into()?);
+                Ok(Some((shard, offset, size)))
+            }
+        }
     }
 
     pub fn root(&self, key: &str) -> Result<Option<RootRec>> {

@@ -5,7 +5,7 @@ use channel_sweeper::narinfo::{path_hash, Compression};
 use channel_sweeper::nixbase32::encode_hash;
 use channel_sweeper::plan::{Filters, Row};
 use channel_sweeper::walk::Walk;
-use channel_sweeper::{audit, channels, execute, inventory, plan, retention};
+use channel_sweeper::{audit, channels, execute, inventory, pack, plan, retention};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use reqwest::Client;
@@ -96,6 +96,21 @@ enum Cmd {
         account: String,
         #[arg(long, default_value = "manifests")]
         out_dir: PathBuf,
+    },
+    /// Pack the delete set into tar shards for Deep Archive
+    Pack {
+        #[arg(long, default_value = "https://cache.nixos.org")]
+        cache_url: String,
+        #[arg(long, default_value = "shards")]
+        out_dir: PathBuf,
+        /// target shard size in MB
+        #[arg(long, default_value_t = 4096)]
+        shard_size_mb: u64,
+        #[arg(long, default_value_t = 64)]
+        concurrency: usize,
+        /// stop after N objects, resumable
+        #[arg(long)]
+        limit: Option<u64>,
     },
     /// Explain why a store hash is live or dead
     Audit { hash: String },
@@ -286,6 +301,29 @@ async fn main() -> Result<()> {
             );
             println!("{}", execute::job_instructions(&bucket, &account, &out_dir));
         }
+        Cmd::Pack {
+            cache_url,
+            out_dir,
+            shard_size_mb,
+            concurrency,
+            limit,
+        } => {
+            let fetcher = Arc::new(pack::HttpObjects::new(&cache_url)?);
+            let stats = pack::pack(
+                &db,
+                fetcher,
+                &out_dir,
+                shard_size_mb << 20,
+                limit,
+                concurrency,
+            )
+            .await?;
+            println!(
+                "packed {} objects / {} bytes into {} shards ({} missing)",
+                stats.objects, stats.bytes, stats.shards, stats.missing
+            );
+            println!("{}", pack::upload_instructions(&out_dir, stats.shards));
+        }
         Cmd::Audit { hash } => {
             let h = path_hash(&hash)
                 .context("invalid store hash (expected <32-char-hash>[-name] or /nix/store/...)")?;
@@ -329,6 +367,11 @@ async fn main() -> Result<()> {
             println!("# drop delete markers of the metadata (within 30d):");
             for key in [format!("{hash}.narinfo"), format!("{hash}.ls")] {
                 println!("aws s3api list-object-versions --bucket nix-cache --prefix {key} # then delete-object --version-id <marker>");
+                if let Some((shard, offset, size)) = db.pack_entry(&key)? {
+                    println!(
+                        "# or extract from pack shard {shard:05} at offset {offset} ({size} bytes)"
+                    );
+                }
             }
         }
         Cmd::Status => {

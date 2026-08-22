@@ -102,6 +102,20 @@ Two tag-filtered lifecycle rules on the bucket do the rest:
 `sweeper:action=archive` transitions to Deep Archive,
 `sweeper:action=delete` expires into a delete marker.
 
+### pack
+
+Instead of deleting the small dead objects outright, pack them into tar
+shards for Deep Archive. The index (key to shard and offset) lives in
+the sweeper database, so single objects can be recovered with a ranged
+restore.
+
+```console
+$ channel-sweeper pack --limit 20 --shard-size-mb 1 --out-dir shards
+packed 20 objects / 50071 bytes into 1 shards (0 missing)
+$ tar tf shards/pack-00000.tar | head -1
+log/hi4rw1g6m7hak1xzqy38i9xl7jdji849-xonsh-0.9.13.drv
+```
+
 ### audit
 
 ```console
