@@ -57,6 +57,8 @@ for branch in "${branches[@]}"; do
   # supportedSystems defaults in each branch mirror the Hydra jobset config
   nix-eval-jobs \
     --workers "$workers" \
+    --no-instantiate \
+    --force-recurse \
     --gc-roots-dir "$workdir/gcroots" \
     "$workdir/nixpkgs/$entry" |
     jq -r 'select(.error == null) | .outputs[]?' |
