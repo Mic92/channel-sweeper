@@ -6,10 +6,9 @@ The cache has collected 12 years of build artifacts and nobody has ever
 deleted anything. channel-sweeper figures out which store paths are
 still reachable from NixOS channels and release jobsets, compares that
 against the bucket's S3 inventory, and writes a plan you can review
-before it touches anything. Large dead nars are moved to Deep Archive,
-where they can still be restored. Small dead objects can be packed into
-tar archives or deleted. All state lives in a single local RocksDB, and
-every step can be interrupted and resumed.
+before it touches anything. Dead objects can be archived or deleted.
+All state lives in a single local RocksDB, and every step can be
+interrupted and resumed.
 
 ## How a sweep works
 
@@ -108,6 +107,19 @@ If you run it in the wrong order, it tells you:
 $ channel-sweeper plan --inventory-csv /dev/null
 Error: walk not finished: 24928 frontier entries left
 ```
+
+By default nars of 1 MB and more are planned for Deep Archive and
+everything else for deletion. `--archive-threshold` moves that
+boundary, and `--no-archive` plans everything for deletion. In that
+case there is nothing to pack, so the sweep is just:
+
+```console
+$ channel-sweeper plan --inventory-parquet inv/ --no-archive
+$ channel-sweeper execute --approve-deletes --allow-unpacked --account ...
+```
+
+Since deletes only create delete markers, even this is reversible
+until a lifecycle rule expires the noncurrent versions.
 
 ### pack
 

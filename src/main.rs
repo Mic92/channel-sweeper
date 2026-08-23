@@ -81,6 +81,9 @@ enum Cmd {
         /// nars >= this many bytes are archived instead of deleted
         #[arg(long, default_value_t = 1 << 20)]
         archive_threshold: u64,
+        /// plan every dead object for deletion, archive nothing
+        #[arg(long, conflicts_with = "archive_threshold")]
+        no_archive: bool,
         /// age-out window for log/ and debuginfo/ in days
         #[arg(long, default_value_t = 730)]
         window_days: i64,
@@ -240,6 +243,7 @@ async fn main() -> Result<()> {
             prefix,
             max_objects,
             archive_threshold,
+            no_archive,
             window_days,
             allow_empty_live,
         } => {
@@ -262,7 +266,11 @@ async fn main() -> Result<()> {
                 older_than: now - older_than_days * 24 * 3600,
                 prefix,
                 max_objects,
-                archive_threshold,
+                archive_threshold: if no_archive {
+                    u64::MAX
+                } else {
+                    archive_threshold
+                },
                 aged_cutoff: now - window_days * 24 * 3600,
             };
             let s = match (&inventory_parquet, &inventory_csv) {
